@@ -1,4 +1,4 @@
-# Undervisited Radar — Despiked Logistic Radar
+# Undervisited Radar — Ensemble Radar v2
 
 An original forecaster for the make.fun bounty
 **"Undervisited Radar: Rank the Next Roblox Breakout"**.
@@ -12,25 +12,36 @@ next 30 days.
    median nonzero day is replaced by that median. A single spike day is the
    main trap in this data — it inflates level and fake slope, then fades —
    so spikes are removed before anything is measured.
-2. **Score.** Every eligible game gets a breakout probability from a logistic
-   regression on 10 features: growth (log ratio of the median of the last 5
-   nonzero days to the first 5; 0 when fewer than 8 nonzero days on a
-   14-day snapshot; k = min(5, len//2) on shorter snapshots), log level
-   (median of the last 5 nonzero days), favorites ratio, average session
-   length / 20, log age, a new-launch flag (age ≤ 4), log last-day visits,
-   log total visits, and the interactions growth × favorites ratio and
-   growth × log level. The weights are constants fitted on the 12 public
-   practice snapshots (plain logistic regression, L2 λ = 5, no class
-   weights) and bundled in `main.py` — no data file is read at run time.
-3. **Week type.** The kind of week is inferred from the established
+2. **Features.** 21 features per game: robust trend statistics on the
+   despiked series (median-based growth over two windows — last-5/first-5
+   nonzero days and last-7/first-7 means — a log-linear slope and its
+   acceleration between halves, the up-day share, dispersion, the raw
+   spike ratio), engagement ratios (favorites per visit, favorites per
+   day, average session length), and two feasibility views of the 100,000
+   line: the daily average still needed versus the current level, and the
+   projected total if the recent run-rate simply holds for 30 days.
+3. **Score.** The breakout probability is the average of three models,
+   all fitted on the 12 public practice snapshots and bundled in
+   `main.py` as constants (no data file is read at run time):
+   - a logistic regression on the 21 features (L2 λ = 10);
+   - a gradient-boosted tree classifier (150 depth-2 trees, exact greedy
+     splits, learning rate folded into the leaf values);
+   - a gradient-boosted regression on log future visits, converted to a
+     probability by asking how likely a lognormal outcome with the
+     training residual σ is to cross the 100,000-visit line.
+   The three models disagree per week type in instructive ways; averaging
+   them is what lifts the hard cases (see Validation).
+4. **Week type.** The kind of week is inferred from the established
    (ineligible, ≥ 25,000 visits) games: the median log level-ratio
    (median of the last 5 days / median of the first 5) across them.
    Below −0.15 → a nothing-week, answer `[]`; below −0.05 → quiet week,
    top 3; below +0.12 → normal week, top 6; otherwise viral week, top 10.
    The list length matters because the score is nDCG-like: a list longer
    than the week's true breakout count is penalised through the denominator.
-4. **Output.** The top-k games by probability, with a floor of P ≥ 0.02,
-   as `{"ranked": [...]}` — at most 10 ids, each eligible, each once.
+5. **Output.** The top-k games by ensemble probability as
+   `{"ranked": [...]}` — at most 10 ids, each eligible, each once.
+   Malformed rows (missing id, unusable visits, broken series) are
+   skipped defensively rather than crashing the run.
 
 ## Why these signals
 
@@ -50,18 +61,28 @@ games with known 30-day outcomes):
 
 ## Validation (official kit checker)
 
-Dev score on the 13 public examples: **84/100** — 11 of 13 cases pass
-at bar 0.4 (ex1 scores 1.0; the three nothing-weeks p10–p12 score 1.0
-with the correct empty list). The two misses are the 2-breakout quiet
-weeks p01 (0.296) and p02 (0.191), whose breakouts are marginal
-(growth 0.58–0.88, age 3–4 launches) and not cleanly separable from
-dozens of similar candidates. Leave-one-snapshot-out: 80/96 on p01–p12,
-so the model generalises rather than memorising.
+Dev score on the 13 public examples: **92/100** — 12 of 13 cases pass
+(v1 scored 84/100). Per case: ex1 1.0 · p01 0.469 (v1: 0.296) ·
+p02 0.303 (v1: 0.191, the only miss) · p03 0.765 · p04 0.775 ·
+p05 0.624 (v1: 0.494) · p06 0.546 · p07 0.511 (v1: 0.420) ·
+p08 0.870 (v1: 0.782) · p09 0.718 (v1: 0.539) · p10–p12 1.0
+(correct empty lists). Pooled over p01–p12 the picks' precision rises
+0.50 → 0.57 and recall 0.44 → 0.50 versus v1.
 
-Variants tried and beaten: pure exponential projection (4/100), ridge
-regression on log-future-visits (24/100), logit without despiking
-(40/96), manual probability buckets (64/96), class-weighted logit
-(72/96), growth without the 8-nonzero-day rule (64/96 LOSO).
+Leave-one-snapshot-out (the honest generalisation estimate): the
+ensemble scores 57 final-scheme points across p01–p12 versus 49 for
+the v1 model refit the same way, and its ranking is stable across
+boosting hyperparameters — the gain comes from model diversity, not
+from a knife-edge fit. The remaining misses are the marginal
+2-breakout quiet weeks, whose winners are only weakly separable from
+dozens of similar candidates, plus a residue of breakouts with no
+visible signal in the window at all.
+
+Variants tried and beaten: the v1 single logit on its 10 features,
+the 21-feature logit alone, either boosted model alone, rank-averaged
+ensembles, snapshot-percentile features, and adaptive list lengths
+driven by total predicted probability (they break the nothing-weeks,
+which the week-type gate handles exactly).
 
 ## Running
 
@@ -72,4 +93,5 @@ python3 main.py in.json out.json   # explicit paths (local testing)
 
 Python 3.13, standard library only. Fully deterministic — no randomness,
 no network, no files read besides the input snapshot. Runs in well under
-2 seconds per case (~300 games).
+2 seconds per case (~300 games; measured ≤ 0.23 s including interpreter
+start).
