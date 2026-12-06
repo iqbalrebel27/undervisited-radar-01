@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Self-contained test suite for the Undervisited Radar entry.
+"""Self-contained test suite for the Undervisited Radar entry (v3).
 
 Run:  python3 tests/run_tests.py
 Exits 0 when every check passes, 1 otherwise. Standard library only;
 all data is synthetic (the official dev pack lives in the kit, not here).
+
+v3 API under test: rank / features / breakout_probability plus the
+policy block (_median_ratio, _t_distribution, _p_pass, _choose_k) and
+the young-launch sub-model (_young_prob). The v2 hard week-type gates
+(week_type / fixed K_BY_WEEK list lengths) no longer drive rank(); the
+legacy constants may still exist but are not asserted as behaviour.
 """
 
 import importlib.util
@@ -41,9 +47,9 @@ GROW2 = [200, 220, 240, 265, 290, 320, 350, 385, 420, 460, 505, 555, 610, 670]
 
 
 def synthetic():
-    """Flat established ballast (week reads 'normal'), plus five eligible
-    games of known character: strong grower, moderate grower, flat,
-    one-day spiker, decliner."""
+    """Flat established ballast, plus five eligible games of known
+    character: strong grower, moderate grower, flat, one-day spiker,
+    decliner."""
     games = [game(f"g9{i:03d}", 60000, [4000] * 14, fav=3000, age=200)
              for i in range(40)]
     games.append(game("g100", sum(GROW), GROW, fav=int(sum(GROW) * 0.09),
@@ -79,24 +85,80 @@ def test_ordering():
     snap = synthetic()
     ranked = radar.rank(snap)
     check("contract holds", contract(snap, ranked), f"ranked={ranked}")
-    check("week reads normal, k<=6", len(ranked) <= 6, f"len={len(ranked)}")
     check("strong grower first", ranked[:1] == ["g100"], f"ranked={ranked}")
     check("moderate grower second", ranked[1:2] == ["g500"],
           f"ranked={ranked}")
-    check("spiker below both growers",
-          ranked.index("g300") > ranked.index("g500"), f"ranked={ranked}")
-    check("decliner last of the five",
-          ranked[-1] == "g400", f"ranked={ranked}")
+    if "g300" in ranked:
+        check("spiker below both growers",
+              ranked.index("g300") > ranked.index("g500"),
+              f"ranked={ranked}")
+    if "g400" in ranked:
+        check("decliner below both growers",
+              ranked.index("g400") > ranked.index("g500"),
+              f"ranked={ranked}")
 
 
-def test_week_gates():
-    print("week-type gates")
-    dec = [6000, 5600, 5200, 4800, 4500, 4200, 3900, 3600, 3400, 3150,
-           2900, 2700, 2500, 2300]
+def test_policy():
+    print("v3 policy block")
+    check("kind prior sums to 1",
+          abs(sum(radar.KIND_PRIOR.values()) - 1.0) < 1e-12)
+    check("kind gauss/prior/range keys aligned",
+          set(radar.KIND_GAUSS) == set(radar.KIND_PRIOR)
+          == set(radar.T_RANGE))
+    prior_dist = radar._t_distribution(None)
+    check("no-evidence |T| dist: 19 slots, sums to 1",
+          len(prior_dist) == 19 and abs(sum(prior_dist) - 1.0) < 1e-9,
+          f"sum={sum(prior_dist)}")
+    none_dist = radar._t_distribution(-0.22)
+    check("none-like ratio puts most mass on |T|=0",
+          none_dist[0] > 0.5, f"p0={none_dist[0]}")
+    viral_dist = radar._t_distribution(0.22)
+    check("viral-like ratio puts most mass on |T| in 11..18",
+          sum(viral_dist[11:]) > 0.5, f"mass={sum(viral_dist[11:])}")
+    probs = [0.5, 0.4, 0.3, 0.2, 0.1]
+    check("_p_pass(0) equals P(|T|=0)",
+          abs(radar._p_pass(0, probs, prior_dist) - prior_dist[0]) < 1e-12)
+    check("_p_pass within [0, 1] for all k",
+          all(0.0 <= radar._p_pass(k, probs, prior_dist) <= 1.0
+              for k in range(6)))
+    k = radar._choose_k(probs, prior_dist)
+    check("_choose_k within 0..len(probs)", 0 <= k <= len(probs),
+          f"k={k}")
+    check("_choose_k picks 0 when |T|=0 is certain",
+          radar._choose_k(probs, [1.0] + [0.0] * 18) == 0)
+    check("median ratio of flat ballast is ~0",
+          abs(radar._median_ratio(synthetic()["games"])) < 1e-9)
+    check("median ratio with no ineligible games is None",
+          radar._median_ratio([game("g1", 100, [10] * 14)]) is None)
+
+
+def test_young():
+    print("young-launch sub-model")
+    old = game("g1", 5000, GROW, fav=100, age=30)
+    check("game with >5 nonzero days -> None",
+          radar._young_prob(old) is None)
+    young = game("g2", 900, [100, 200, 420], fav=90, sess=15.0, age=2)
+    p = radar._young_prob(young)
+    check("young game -> probability in (0, 1)",
+          p is not None and 0.0 < p < 1.0, f"p={p}")
+    empty = game("g3", 0, [], fav=0, age=1)
+    p0 = radar._young_prob(empty)
+    check("young game with no days -> probability in (0, 1)",
+          p0 is not None and 0.0 < p0 < 1.0, f"p={p0}")
+    check("young weights aligned",
+          len(radar.YOUNG_W_FULL) == 11 and len(radar.YOUNG_W_LVL) == 6)
+
+
+def test_week_shapes():
+    print("week shapes under the soft policy")
+    # Median log level-ratio = log(4100/5000) ~= -0.20, squarely in the
+    # "none" kind cluster (mu=-0.217), so the posterior puts ~all mass
+    # on |T|=0 and the expected-pass policy must return an empty list.
+    dec = [5000] * 7 + [4100] * 7
     games = [game(f"g9{i:03d}", 90000, dec, fav=3000, age=200)
              for i in range(40)]
     games.append(game("g100", sum(GROW), GROW, fav=1200, sess=16.0, age=14))
-    check("nothing-week -> empty list",
+    check("collapsing week -> empty list",
           radar.rank({"games": games}) == [])
     rise = [2000, 2100, 2200, 2320, 2440, 2560, 2690, 2830, 2970, 3120,
             3280, 3440, 3610, 3790]
@@ -106,8 +168,9 @@ def test_week_gates():
         games.append(game(f"g1{j:02d}", sum(GROW), GROW, fav=1200,
                           sess=16.0, age=14))
     ranked = radar.rank({"games": games})
-    check("viral week caps at 10 picks", len(ranked) == 10,
-          f"len={len(ranked)}")
+    check("viral week: contract holds, 1..10 picks",
+          contract({"games": games}, ranked) and 1 <= len(ranked) <= 10,
+          f"ranked={ranked}")
 
 
 def test_edge_cases():
@@ -183,6 +246,10 @@ def test_features():
                                   and 0 <= nd[3] < len(t)
                                   and 0 <= nd[4] < len(t))]
     check("tree node/feature indices valid", not bad, f"bad={bad[:3]}")
+    p = radar.breakout_probability(g)
+    check("breakout probability in [0, 1]", 0.0 <= p <= 1.0, f"p={p}")
+    check("despike caps a spike day at the median",
+          radar.despike([100, 100, 100, 10000]) == [100, 100, 100, 100])
 
 
 def test_end_to_end():
@@ -217,7 +284,9 @@ def test_end_to_end():
 
 def main():
     test_ordering()
-    test_week_gates()
+    test_policy()
+    test_young()
+    test_week_shapes()
     test_edge_cases()
     test_features()
     test_end_to_end()
